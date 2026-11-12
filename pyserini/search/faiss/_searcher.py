@@ -19,13 +19,16 @@ This module provides Pyserini's dense search interface to FAISS index.
 The main entry point is the ``FaissSearcher`` class.
 """
 
+import logging
 import os
 from dataclasses import dataclass
 from typing import Dict, List, Union, Optional, Tuple
 
+# Work around duplicate OpenMP runtimes in the same Python process on macOS.
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "True")
+
 import faiss
 import numpy as np
-from transformers.file_utils import requires_backends
 
 from pyserini.encode import QueryEncoder, AutoQueryEncoder
 from pyserini.encode import (
@@ -40,8 +43,11 @@ from pyserini.util import (
     download_prebuilt_index,
     get_dense_indexes_info,
     get_sparse_index,
+    resolve_device,
 )
 from ._prf import PrfDenseSearchResult
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -67,9 +73,8 @@ class FaissSearcher:
         normalize_distances: bool = False,
         faiss_device: str = "cpu",
     ):
-        # The tranformers utils only checks for faiss, need to add faiss_gpu to the backend mapping before using it.
-        if faiss_device == "cpu":
-            requires_backends(self, "faiss")
+        self.faiss_device = resolve_device(faiss_device, backend='faiss')
+        self._faiss_gpu_resources = None
 
         if not isinstance(query_encoder, str):
             self.query_encoder = query_encoder
@@ -112,10 +117,10 @@ class FaissSearcher:
             Searcher built from the prebuilt faiss index.
         """
         print(f'Attempting to initialize prebuilt index {prebuilt_index_name}.')
-        # see integrations/papers/test_sigir2021.py - preserve working commands published in papers
+        # see integrations/core/papers/test_sigir2021.py - preserve working commands published in papers
         if prebuilt_index_name == 'msmarco-passage-tct_colbert-hnsw':
             prebuilt_index_name = 'msmarco-v1-passage.tct_colbert.hnsw'
-        # see integrations/papers/test_ecir2023.py - preserve working commands published in papers
+        # see integrations/core/papers/test_ecir2023.py - preserve working commands published in papers
         elif prebuilt_index_name == 'wikipedia-dpr-dkrr-nq':
             prebuilt_index_name = 'wikipedia-dpr-100w.dkrr-nq'
 
@@ -311,6 +316,18 @@ class FaissSearcher:
         index_path = os.path.join(index_dir, 'index')
         docid_path = os.path.join(index_dir, 'docid')
         index = faiss.read_index(index_path)
+        if self.faiss_device != 'cpu':
+            try:
+                self._faiss_gpu_resources = faiss.StandardGpuResources()
+                gpu_id = int(self.faiss_device.split(':', 1)[1])
+                index = faiss.index_cpu_to_gpu(self._faiss_gpu_resources, gpu_id, index)
+            except Exception as e:
+                logger.warning(
+                    "Failed to initialize FAISS on %s (%s); falling back to cpu.",
+                    self.faiss_device,
+                    e,
+                )
+                self.faiss_device = 'cpu'
         docids = self.load_docids(docid_path)
         return index, docids
 
@@ -366,22 +383,13 @@ class BinaryDenseFaissSearcher(FaissSearcher):
         Path to faiss index directory.
     """
 
-    def __init__(
-        self,
-        index_dir: str,
-        query_encoder: Union[QueryEncoder, str],
-        prebuilt_index_name: Optional[str] = None,
-    ):
-        super().__init__(index_dir, query_encoder, prebuilt_index_name)
+    def __init__(self, index_dir: str, query_encoder: Union[QueryEncoder, str],
+                 prebuilt_index_name: Optional[str] = None, normalize_distances: bool = False,
+                 faiss_device: str = "cpu"):
+        super().__init__(index_dir, query_encoder, prebuilt_index_name, normalize_distances, faiss_device)
 
-    def search(
-        self,
-        query: str,
-        k: int = 10,
-        binary_k: int = 100,
-        rerank: bool = True,
-        threads: int = 1,
-    ) -> List[DenseSearchResult]:
+    def search(self, query: str, k: int = 10, binary_k: int = 100, rerank: bool = True,
+               threads: int = 1) -> List[DenseSearchResult]:
         """Search the collection.
 
         Parameters
@@ -410,26 +418,13 @@ class BinaryDenseFaissSearcher(FaissSearcher):
         dense_emb_q = dense_emb_q.reshape((1, len(dense_emb_q)))
         sparse_emb_q = sparse_emb_q.reshape((1, len(sparse_emb_q)))
         faiss.omp_set_num_threads(threads)
-        distances, indexes = self.binary_dense_search(
-            k, binary_k, rerank, dense_emb_q, sparse_emb_q
-        )
+        distances, indexes = self.binary_dense_search(k, binary_k, rerank, dense_emb_q, sparse_emb_q)
         distances = distances.flat
         indexes = indexes.flat
-        return [
-            DenseSearchResult(str(idx), score)
-            for score, idx in zip(distances, indexes)
-            if idx != -1
-        ]
+        return [DenseSearchResult(str(idx), score) for score, idx in zip(distances, indexes) if idx != -1]
 
-    def batch_search(
-        self,
-        queries: List[str],
-        q_ids: List[str],
-        k: int = 10,
-        binary_k: int = 100,
-        rerank: bool = True,
-        threads: int = 1,
-    ) -> Dict[str, List[DenseSearchResult]]:
+    def batch_search(self, queries: List[str], q_ids: List[str], k: int = 10, binary_k: int = 100,
+                     rerank: bool = True, threads: int = 1) -> Dict[str, List[DenseSearchResult]]:
         """
 
         Parameters
@@ -464,38 +459,25 @@ class BinaryDenseFaissSearcher(FaissSearcher):
         n, m = dense_q_embs.shape
         assert m == self.dimension
         faiss.omp_set_num_threads(threads)
-        D, I = self.binary_dense_search(
-            k, binary_k, rerank, dense_q_embs, sparse_q_embs
-        )
+        D, I = self.binary_dense_search(k, binary_k, rerank, dense_q_embs, sparse_q_embs)
         return {
-            key: [
-                DenseSearchResult(str(idx), score)
-                for score, idx in zip(distances, indexes)
-                if idx != -1
-            ]
+            key: [DenseSearchResult(str(idx), score) for score, idx in zip(distances, indexes) if idx != -1]
             for key, distances, indexes in zip(q_ids, D, I)
         }
 
     def binary_dense_search(self, k, binary_k, rerank, dense_emb_q, sparse_emb_q):
         num_queries = dense_emb_q.shape[0]
-        sparse_emb_q = np.packbits(np.where(sparse_emb_q > 0, 1, 0)).reshape(
-            num_queries, -1
-        )
+        sparse_emb_q = np.packbits(np.where(sparse_emb_q > 0, 1, 0)).reshape(num_queries, -1)
 
         if not rerank:
             distances, indexes = self.index.search(sparse_emb_q, k)
         else:
             raw_index = self.index.index
             _, indexes = raw_index.search(sparse_emb_q, binary_k)
-            sparse_emb_p = np.vstack(
-                [
-                    np.unpackbits(raw_index.reconstruct(int(id_)))
-                    for id_ in indexes.reshape(-1)
-                ]
-            )
-            sparse_emb_p = sparse_emb_p.reshape(
-                dense_emb_q.shape[0], binary_k, dense_emb_q.shape[1]
-            )
+            sparse_emb_p = np.vstack([
+                np.unpackbits(raw_index.reconstruct(int(id_))) for id_ in indexes.reshape(-1)
+            ])
+            sparse_emb_p = sparse_emb_p.reshape(dense_emb_q.shape[0], binary_k, dense_emb_q.shape[1])
             sparse_emb_p = sparse_emb_p.astype(np.float32)
             sparse_emb_p = sparse_emb_p * 2 - 1
             distances = np.einsum("ijk,ik->ij", sparse_emb_p, dense_emb_q)
@@ -507,15 +489,51 @@ class BinaryDenseFaissSearcher(FaissSearcher):
                 dtype=np.int32,
             )
             indexes = indexes.reshape(num_queries, -1)[:, :k]
-            distances = distances[np.arange(num_queries)[:, None], sorted_indices][
-                :, :k
-            ]
+            distances = distances[np.arange(num_queries)[:, None], sorted_indices][:, :k]
         return distances, indexes
 
     def load_index(self, index_dir: str):
         index_path = os.path.join(index_dir, 'index')
-        index = faiss.read_index_binary(index_path)
+        try:
+            index = faiss.read_index_binary(index_path)
+        except RuntimeError as e:
+            if "code_size=0" not in str(e):
+                raise
+            try:
+                index = self._read_legacy_binary_idmap_index(index_path)
+            except RuntimeError:
+                raise e
         return index, None
+
+    @staticmethod
+    def _read_legacy_binary_idmap_index(index_path: str):
+        if not hasattr(faiss, 'PyCallbackIOReader'):
+            raise RuntimeError('FAISS PyCallbackIOReader is not available.')
+
+        with open(index_path, 'rb') as f:
+            header = f.read(12)
+            if len(header) < 12 or header[:4] != b'IBMp':
+                raise RuntimeError('Not a legacy FAISS binary ID-map index.')
+            dim = int.from_bytes(header[4:8], byteorder='little')
+            if dim % 8 != 0:
+                raise RuntimeError('Invalid legacy FAISS binary index dimension.')
+            code_size = (dim // 8).to_bytes(4, byteorder='little')
+            f.seek(0)
+
+            def read(size):
+                data = f.read(size)
+                start = read.offset
+                read.offset += len(data)
+                if start < 12 and read.offset > 8:
+                    # Older FAISS binary ID-map indexes omitted code_size in the outer header.
+                    data = bytearray(data)
+                    for pos in range(max(start, 8), min(read.offset, 12)):
+                        data[pos - start] = code_size[pos - 8]
+                    data = bytes(data)
+                return data
+
+            read.offset = 0
+            return faiss.read_index_binary(faiss.PyCallbackIOReader(read))
 
     @staticmethod
     def _init_encoder_from_str(encoder):

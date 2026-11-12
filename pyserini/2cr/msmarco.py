@@ -16,18 +16,24 @@
 
 import argparse
 import importlib.resources
-import math
 import os
 import re
 import sys
 import time
-from collections import defaultdict, namedtuple
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import UTC, datetime
 from string import Template
 
 import yaml
 
-from ._base import run_eval_and_return_metric, ok_str, okish_str, fail_str
+from pyserini.util import run_command
+
+from ._base import (
+    compare_reproduction_score,
+    format_reproduction_status,
+    read_file,
+    run_eval_and_return_metric,
+)
 
 dense_threads = 16
 dense_batch_size = 512
@@ -37,152 +43,143 @@ sparse_batch_size = 128
 # The models: the rows of the results table will be ordered this way.
 models = {
     # MS MARCO v1 passage
-    'msmarco-v1-passage':
-    ['bm25-default',
-     'bm25-rm3-default',
-     'bm25-rocchio-default',
-     '',
-     'bm25-tuned',
-     'bm25-rm3-tuned',
-     'bm25-rocchio-tuned',
-     '',
-     'bm25-d2q-t5-default',
-     'bm25-rm3-d2q-t5-default',
-     'bm25-rocchio-d2q-t5-default',
-     '',
-     'bm25-d2q-t5-tuned',
-     'bm25-rm3-d2q-t5-tuned',
-     'bm25-rocchio-d2q-t5-tuned',
-     '',
-     'unicoil',
-     'unicoil-pytorch',
-     'unicoil-onnx',
-     '',
-     'unicoil-noexp',
-     'unicoil-noexp-pytorch',
-     'unicoil-noexp-onnx',
-     '',
-     'splade-pp-ed-pytorch',
-     'splade-pp-ed-onnx',
-     'splade-pp-ed-rocchio-pytorch',
-     'splade-pp-ed-rocchio-onnx',
-     'splade-pp-sd-pytorch',
-     'splade-pp-sd-onnx',
-     'splade-pp-sd-rocchio-pytorch',
-     'splade-pp-sd-rocchio-onnx',
-     'splade-v3-pytorch',
-     'splade-v3-rocchio-pytorch',
-     '',
-     'ance-pytorch',
-     'ance-avg-prf-pytorch',
-     'ance-rocchio-prf-pytorch',
-     '',
-     'sbert-pytorch',
-     'sbert-avg-prf-pytorch',
-     'sbert-rocchio-prf-pytorch',
-     '',
-     'distilbert-kd-pytorch',
-     'distilbert-kd-tasb-pytorch',
-     'distilbert-kd-tasb-avg-prf-pytorch',
-     'distilbert-kd-tasb-rocchio-prf-pytorch',
-     '',
-     'tct_colbert-v2-hnp-pytorch',
-     'tct_colbert-v2-hnp-avg-prf-pytorch',
-     'tct_colbert-v2-hnp-rocchio-prf-pytorch',
-     '',
-     'tct_colbert-v2-hnp-bm25-pytorch',
-     'tct_colbert-v2-hnp-bm25d2q-pytorch',
-     '',
-     'slimr',
-     'slimr-pp',
-     '',
-     'aggretriever-distilbert-pytorch',
-     'aggretriever-cocondenser-pytorch',
-     '',
-     'openai-ada2',
-     'openai-ada2-hyde',
-     'openai-text-embedding-3-large',
-     '',
-     'cosdpr-distil.faiss-flat.pytorch',
-     'cosdpr-distil.lucene-hnsw.onnx',
-     'cosdpr-distil.lucene-hnsw-int8.onnx',
-     '',
-     'bge-base-en-v1.5.faiss-flat.pytorch',
-     'bge-base-en-v1.5.lucene-hnsw.onnx',
-     'bge-base-en-v1.5.lucene-hnsw-int8.onnx',
-     '',
-     'cohere-embed-english-v3.0',
-     ],
-
+    'msmarco-v1-passage': [
+        'bm25-default',
+        'bm25-rm3-default',
+        'bm25-rocchio-default',
+        '',
+        'bm25-tuned',
+        'bm25-rm3-tuned',
+        'bm25-rocchio-tuned',
+        '',
+        'bm25-d2q-t5-default',
+        'bm25-rm3-d2q-t5-default',
+        'bm25-rocchio-d2q-t5-default',
+        '',
+        'bm25-d2q-t5-tuned',
+        'bm25-rm3-d2q-t5-tuned',
+        'bm25-rocchio-d2q-t5-tuned',
+        '',
+        'unicoil-noexp-pytorch',
+        'unicoil-noexp-onnx',
+        'unicoil-pytorch',
+        'unicoil-onnx',
+        '',
+        'splade-pp-ed-pytorch',
+        'splade-pp-ed-onnx',
+        'splade-pp-ed-rocchio-pytorch',
+        'splade-pp-ed-rocchio-onnx',
+        'splade-pp-sd-pytorch',
+        'splade-pp-sd-onnx',
+        'splade-pp-sd-rocchio-pytorch',
+        'splade-pp-sd-rocchio-onnx',
+        'splade-v3-pytorch',
+        'splade-v3-rocchio-pytorch',
+        '',
+        'slideon-pytorch',
+        'slideon-onnx',
+        '',
+        'ance-pytorch',
+        'ance-avg-prf-pytorch',
+        'ance-rocchio-prf-pytorch',
+        '',
+        'sbert-pytorch',
+        'sbert-avg-prf-pytorch',
+        'sbert-rocchio-prf-pytorch',
+        '',
+        'distilbert-kd-pytorch',
+        'distilbert-kd-tasb-pytorch',
+        'distilbert-kd-tasb-avg-prf-pytorch',
+        'distilbert-kd-tasb-rocchio-prf-pytorch',
+        '',
+        'tct_colbert-v2-hnp-pytorch',
+        'tct_colbert-v2-hnp-avg-prf-pytorch',
+        'tct_colbert-v2-hnp-rocchio-prf-pytorch',
+        '',
+        'tct_colbert-v2-hnp-bm25-pytorch',
+        'tct_colbert-v2-hnp-bm25d2q-pytorch',
+        '',
+        'slimr',
+        'slimr-pp',
+        '',
+        'aggretriever-distilbert-pytorch',
+        'aggretriever-cocondenser-pytorch',
+        '',
+        'openai-ada2',
+        'openai-ada2-hyde',
+        'openai-text-embedding-3-large',
+        '',
+        'cohere-embed-english-v3.0',
+        '',
+        'cosdpr-distil.faiss-flat.pytorch',
+        'cosdpr-distil.lucene-hnsw.onnx',
+        'cosdpr-distil.lucene-hnsw-int8.onnx',
+        '',
+        'bge-base-en-v1.5.faiss-flat.pytorch',
+        'bge-base-en-v1.5.lucene-hnsw.onnx',
+        'bge-base-en-v1.5.lucene-hnsw-int8.onnx',
+    ],
     # MS MARCO v1 doc
-    'msmarco-v1-doc':
-    ['bm25-doc-default',
-     'bm25-doc-segmented-default',
-     'bm25-rm3-doc-default',
-     'bm25-rm3-doc-segmented-default',
-     'bm25-rocchio-doc-default',
-     'bm25-rocchio-doc-segmented-default',
-     '',
-     'bm25-doc-tuned',
-     'bm25-doc-segmented-tuned',
-     'bm25-rm3-doc-tuned',
-     'bm25-rm3-doc-segmented-tuned',
-     'bm25-rocchio-doc-tuned',
-     'bm25-rocchio-doc-segmented-tuned',
-     '',
-     'bm25-d2q-t5-doc-default',
-     'bm25-d2q-t5-doc-segmented-default',
-     'bm25-rm3-d2q-t5-doc-default',
-     'bm25-rm3-d2q-t5-doc-segmented-default',
-     '',
-     'bm25-d2q-t5-doc-tuned',
-     'bm25-d2q-t5-doc-segmented-tuned',
-     'bm25-rm3-d2q-t5-doc-tuned',
-     'bm25-rm3-d2q-t5-doc-segmented-tuned',
-     '',
-     'unicoil-noexp',
-     'unicoil-noexp-pytorch',
-     '',
-     'unicoil',
-     'unicoil-pytorch'],
-
+    'msmarco-v1-doc': [
+        'bm25-doc-default',
+        'bm25-doc-segmented-default',
+        'bm25-rm3-doc-default',
+        'bm25-rm3-doc-segmented-default',
+        'bm25-rocchio-doc-default',
+        'bm25-rocchio-doc-segmented-default',
+        '',
+        'bm25-doc-tuned',
+        'bm25-doc-segmented-tuned',
+        'bm25-rm3-doc-tuned',
+        'bm25-rm3-doc-segmented-tuned',
+        'bm25-rocchio-doc-tuned',
+        'bm25-rocchio-doc-segmented-tuned',
+        '',
+        'bm25-d2q-t5-doc-default',
+        'bm25-d2q-t5-doc-segmented-default',
+        'bm25-rm3-d2q-t5-doc-default',
+        'bm25-rm3-d2q-t5-doc-segmented-default',
+        '',
+        'bm25-d2q-t5-doc-tuned',
+        'bm25-d2q-t5-doc-segmented-tuned',
+        'bm25-rm3-d2q-t5-doc-tuned',
+        'bm25-rm3-d2q-t5-doc-segmented-tuned',
+        '',
+        'unicoil-noexp-pytorch',
+        'unicoil-pytorch',
+    ],
     # MS MARCO v2 passage
-    'msmarco-v2-passage':
-    ['bm25-default',
-     'bm25-augmented-default',
-     'bm25-rm3-default',
-     'bm25-rm3-augmented-default',
-     '',
-     'bm25-d2q-t5-default',
-     'bm25-d2q-t5-augmented-default',
-     'bm25-rm3-d2q-t5-default',
-     'bm25-rm3-d2q-t5-augmented-default',
-     '',
-     'unicoil-noexp',
-     'unicoil',
-     '',
-     'unicoil-noexp-otf',
-     'unicoil-otf',
-     'slimr-pp'],
-
+    'msmarco-v2-passage': [
+        'bm25-default',
+        'bm25-augmented-default',
+        'bm25-rm3-default',
+        'bm25-rm3-augmented-default',
+        '',
+        'bm25-d2q-t5-default',
+        'bm25-d2q-t5-augmented-default',
+        'bm25-rm3-d2q-t5-default',
+        'bm25-rm3-d2q-t5-augmented-default',
+        '',
+        'unicoil-noexp-pytorch',
+        'unicoil-pytorch',
+        '',
+        'slimr-pp',
+    ],
     # MS MARCO v2 doc
-    'msmarco-v2-doc':
-    ['bm25-doc-default',
-     'bm25-doc-segmented-default',
-     'bm25-rm3-doc-default',
-     'bm25-rm3-doc-segmented-default',
-     '',
-     'bm25-d2q-t5-doc-default',
-     'bm25-d2q-t5-doc-segmented-default',
-     'bm25-rm3-d2q-t5-doc-default',
-     'bm25-rm3-d2q-t5-doc-segmented-default',
-     '',
-     'unicoil-noexp',
-     'unicoil',
-     '',
-     'unicoil-noexp-otf',
-     'unicoil-otf'
-     ]
+    'msmarco-v2-doc': [
+        'bm25-doc-default',
+        'bm25-doc-segmented-default',
+        'bm25-rm3-doc-default',
+        'bm25-rm3-doc-segmented-default',
+        '',
+        'bm25-d2q-t5-doc-default',
+        'bm25-d2q-t5-doc-segmented-default',
+        'bm25-rm3-d2q-t5-doc-default',
+        'bm25-rm3-d2q-t5-doc-segmented-default',
+        '',
+        'unicoil-noexp-pytorch',
+        'unicoil-pytorch',
+    ],
 }
 
 trec_eval_metric_definitions = {
@@ -286,9 +283,9 @@ def find_msmarco_table_topic_set_key_v1(topic_key):
 
 def find_msmarco_table_topic_set_key_v2(topic_key):
     key = ''
-    if topic_key.endswith('dev') or topic_key.endswith('dev-unicoil') or topic_key.endswith('dev-unicoil-noexp'):
+    if topic_key.endswith(('dev', 'dev-unicoil', 'dev-unicoil-noexp')):
         key = 'dev'
-    elif topic_key.endswith('dev2') or topic_key.endswith('dev2-unicoil') or topic_key.endswith('dev2-unicoil-noexp'):
+    elif topic_key.endswith(('dev2', 'dev2-unicoil', 'dev2-unicoil-noexp')):
         key = 'dev2'
     elif topic_key.startswith('dl21'):
         key = 'dl21'
@@ -327,14 +324,6 @@ def format_command(raw):
         .replace('--encoded-corpus', '\\\n  --encoded-corpus') \
         .replace('--encoded-queries', '\\\n  --encoded-queries') \
         .replace('.txt ', '.txt \\\n  ')
-
-
-def read_file(f):
-    fin = open(importlib.resources.files("pyserini.2cr")/f, 'r')
-    text = fin.read()
-    fin.close()
-
-    return text
 
 
 def list_conditions(args):
@@ -398,7 +387,7 @@ def generate_report(args):
         for condition in yaml_data['conditions']:
             name = condition['name']
             display = condition['display-html']
-            row_id = condition['display-row'] if 'display-row' in condition else ''
+            row_id = condition.get('display-row', '')
             cmd_template = condition['command']
 
             row_ids[name] = row_id
@@ -421,8 +410,7 @@ def generate_report(args):
 
                 for expected in topic_set['scores']:
                     for metric in expected:
-                        eval_cmd = f'python -m pyserini.eval.trec_eval ' + \
-                                   f'{trec_eval_metric_definitions[args.collection][eval_key][metric]} {eval_key} {runfile}'
+                        eval_cmd = f'python -m pyserini.eval.trec_eval {trec_eval_metric_definitions[args.collection][eval_key][metric]} {eval_key} {runfile}'
                         eval_commands[name][short_topic_key] += eval_cmd + '\n'
                         table[name][short_topic_key][metric] = expected[metric]
 
@@ -462,9 +450,9 @@ def generate_report(args):
 
         all_rows = '\n'.join(html_rows)
         if args.collection == 'msmarco-v1-passage':
-            full_name = 'MS MARCO V1 Passage Regressions'
+            full_name = 'Pyserini: MS MARCO V1 Passage'
         else:
-            full_name = 'MS MARCO V1 Document Regressions'
+            full_name = 'Pyserini: MS MARCO V1 Doc'
 
         with open(args.output, 'w') as out:
             out.write(Template(html_template).substitute(title=full_name, rows=all_rows))
@@ -514,22 +502,12 @@ def generate_report(args):
 
         all_rows = '\n'.join(html_rows)
         if args.collection == 'msmarco-v2-passage':
-            full_name = 'MS MARCO V2 Passage Regressions'
+            full_name = 'Pyserini: MS MARCO V2 Passage'
         else:
-            full_name = 'MS MARCO V2 Document Regressions'
+            full_name = 'Pyserini: MS MARCO V2 Doc'
 
         with open(args.output, 'w') as out:
             out.write(Template(html_template).substitute(title=full_name, rows=all_rows))
-
-
-FlakyKey = namedtuple('FlakyKey', ['collection', 'name', 'topic_key', 'metric'])
-flaky_dict = {
-    # Score differences between runs on Ubuntu and (Jimmy's) Mac Studio
-    FlakyKey('msmarco-v1-passage', 'tct_colbert-v2-hnp-avg-prf-pytorch', 'dl20', 'nDCG@10'): 0.0009,
-    FlakyKey('msmarco-v1-passage', 'ance-rocchio-prf-pytorch', 'dl19-passage', 'nDCG@10'): 0.0008,
-    # Score differences between tuna and linux.cs
-    FlakyKey('msmarco-v1-passage', 'ance-rocchio-prf-pytorch', 'dl20', 'R@1K'): 0.0011,
-}
 
 
 def run_conditions(args):
@@ -542,9 +520,8 @@ def run_conditions(args):
         yaml_data = yaml.safe_load(f)
         for condition in yaml_data['conditions']:
             # Either we're running all conditions, or running only the condition specified in --condition
-            if not args.all:
-                if not condition['name'] == args.condition:
-                    continue
+            if not args.all and condition['name'] != args.condition:
+                continue
 
             name = condition['name']
             display = condition['display']
@@ -570,9 +547,8 @@ def run_conditions(args):
                 if args.display_commands:
                     print(f'\n```bash\n{format_command(cmd)}\n```\n')
 
-                if not os.path.exists(runfile):
-                    if not args.dry_run:
-                        os.system(cmd)
+                if not os.path.exists(runfile) and not args.dry_run:
+                    run_command(cmd, capture_output=False)
 
                 for expected in topic_set['scores']:
                     for metric in expected:
@@ -583,31 +559,19 @@ def run_conditions(args):
                             if not os.path.exists(runfile):
                                 continue
 
-                            score = float(
-                                run_eval_and_return_metric(
-                                    metric,
-                                    eval_key,
-                                    trec_eval_metric_definitions[args.collection][eval_key][metric],
-                                    runfile))
-                            if math.isclose(score, float(expected[metric])):
-                                result_str = ok_str
-                            # If results are within 0.0005, just call it "OKish".
-                            # If results are actually higher, note with "OKish" also.
-                            elif abs(score-float(expected[metric])) <= 0.0005 or score > float(expected[metric]):
-                                result_str = okish_str + f' expected {expected[metric]:.4f}'
-                            # If there are bigger differences, deal with on a case-by-case basis.
-                            elif abs(score-float(expected[metric])) <= \
-                                    flaky_dict.get(FlakyKey(collection=args.collection, name=name, topic_key=topic_key, metric=metric), 0):
-                                result_str = okish_str + f' expected {expected[metric]:.4f}'
-                            else:
-                                result_str = fail_str + f' expected {expected[metric]:.4f}'
+                            score = float(run_eval_and_return_metric(metric, eval_key,
+                                    trec_eval_metric_definitions[args.collection][eval_key][metric], runfile, display_command=args.display_commands))
+
+                            expected_score = float(expected[metric])
+                            status = compare_reproduction_score(score, expected_score)
+                            result_str = format_reproduction_status(status, expected_score)
                             print(f'    {metric:7}: {score:.4f} {result_str}')
                             table[name][short_topic_key][metric] = score
                         else:
                             table[name][short_topic_key][metric] = expected[metric]
 
                 if not args.skip_eval:
-                    print('')
+                    print()
 
     if args.collection == 'msmarco-v1-passage' or args.collection == 'msmarco-v1-doc':
         print(' ' * 74 + 'TREC 2019' + ' ' * 16 + 'TREC 2020' + ' ' * 12 + 'MS MARCO dev')
@@ -623,7 +587,7 @@ def run_conditions(args):
 
         for name in names:
             if not name:
-                print('')
+                print()
                 continue
             print(f'{table_keys[name]:65}' +
                   f'{table[name]["dl19"]["MAP"]:8.4f}{table[name]["dl19"]["nDCG@10"]:8.4f}{table[name]["dl19"]["R@1K"]:8.4f}  ' +
@@ -643,7 +607,7 @@ def run_conditions(args):
 
         for name in names:
             if not name:
-                print('')
+                print()
                 continue
             print(f'{table_keys[name]:60}' +
                   f'{table[name]["dl21"]["MAP@100"]:8.4f}{table[name]["dl21"]["nDCG@10"]:8.4f}{table[name]["dl21"]["R@1K"]:8.4f}  ' +
@@ -653,8 +617,8 @@ def run_conditions(args):
                   f'{table[name]["dev2"]["MRR@100"]:8.4f}{table[name]["dev2"]["R@1K"]:8.4f}')
 
     end = time.time()
-    start_str = datetime.fromtimestamp(start, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
-    end_str = datetime.fromtimestamp(end, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    start_str = datetime.fromtimestamp(start, tz=UTC).strftime('%Y-%m-%d %H:%M:%S')
+    end_str = datetime.fromtimestamp(end, tz=UTC).strftime('%Y-%m-%d %H:%M:%S')
 
     print('\n')
     print(f'Start time: {start_str}')
@@ -696,14 +660,14 @@ if __name__ == '__main__':
 
     if args.generate_report:
         if not args.output:
-            print(f'Must specify report filename with --output.')
+            print('Must specify report filename with --output.')
             sys.exit()
 
         generate_report(args)
         sys.exit()
 
     if not args.all and not args.condition:
-        print(f'Must specify a specific condition using --condition or use --all to run all conditions.')
+        print('Must specify a specific condition using --condition or use --all to run all conditions.')
         sys.exit()
 
     run_conditions(args)

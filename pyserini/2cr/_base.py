@@ -14,26 +14,100 @@
 # limitations under the License.
 #
 
-import os
-import subprocess
+import importlib.resources
+from decimal import Decimal
+from enum import Enum
+
+from pyserini.util import run_command
 
 fail_str = '\033[91m[FAIL]\033[0m'
 ok_str = '[OK]'
 okish_str = '\033[94m[OKish]\033[0m'
 
 
-def run_command(cmd):
-    process = subprocess.Popen(cmd.split(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    stdout, stderr = process.communicate()
-    stdout = stdout.decode('utf-8')
-    stderr = stderr.decode('utf-8')
-
-    return stdout, stderr
+# Shared policy on the 0–1 scale, matching Anserini's absent-tolerance path.
+NUMERICAL_TOLERANCE = 1e-9
+OKISH_THRESHOLD = 0.0002
 
 
-def run_eval_and_return_metric(metric, eval_key, defs, runfile):
+class ReproductionStatus(Enum):
+    OK = 'OK'
+    OKISH = 'OKish'
+    FAIL = 'FAIL'
+
+
+def compare_reproduction_score(observed: float, expected: float) -> ReproductionStatus:
+    """Classify scores on the 0–1 scale without rounding.
+
+    Policy: https://github.com/castorini/pyserini/issues/2675
+
+    Callers must normalize percentage scores before comparison. Differences up to
+    NUMERICAL_TOLERANCE (1e-9, inclusive) are OK. Otherwise, improvements or
+    differences strictly below OKISH_THRESHOLD (0.0002) are OKish; all other
+    results fail. There is no relative or configurable tolerance.
+
+    Compare decimal string representations to avoid binary subtraction artifacts
+    at the thresholds (e.g., 0.5002 - 0.5000). No fixed-decimal rounding is applied.
+    """
+    delta = abs(Decimal(str(observed)) - Decimal(str(expected)))
+    if delta <= Decimal(str(NUMERICAL_TOLERANCE)):
+        return ReproductionStatus.OK
+    if observed > expected or delta < Decimal(str(OKISH_THRESHOLD)):
+        return ReproductionStatus.OKISH
+    return ReproductionStatus.FAIL
+
+
+def format_reproduction_status(status: ReproductionStatus, expected: float, *, precision: int = 4) -> str:
+    """Format a status label and, for non-OK results, the expected score in its display units."""
+    if status is ReproductionStatus.OK:
+        return ok_str
+    label = okish_str if status is ReproductionStatus.OKISH else fail_str
+    return f'{label} expected {expected:.{precision}f}'
+
+
+def read_file(filename):
+    with importlib.resources.files('pyserini.2cr').joinpath(filename).open('r') as f:
+        return f.read()
+
+
+def format_run_command(raw):
+    options = (
+        '--threads ',
+        '--topics ',
+        '--topics-format ',
+        '--index ',
+        '--onnx-encoder ',
+        '--encoder-class ',
+        '--encoder ',
+        '--encoded-queries ',
+        '--query-prefix ',
+        '--output ',
+        '--output-format ',
+        '--hits ',
+        '--lang ',
+        '--language ',
+        '--runs ',
+        '--runtag ',
+        '--method '
+    )
+    for option in options:
+        raw = raw.replace(option, '\\\n  ' + option)
+    return raw
+
+
+def format_eval_command(raw):
+    return raw.replace('-c ', '\\\n  -c ') \
+        .replace(raw.split()[-1], f'\\\n  {raw.split()[-1]}')
+
+
+def run_eval_and_return_metric(metric, eval_key, defs, runfile, display_command=False):
     eval_cmd = f'python -m pyserini.eval.trec_eval {defs} {eval_key} {runfile}'
-    eval_stdout, eval_stderr = run_command(eval_cmd)
+
+    if display_command:
+        print(f'\n```bash\n{eval_cmd}\n```\n')
+
+    result = run_command(eval_cmd)
+    eval_stdout = result.stdout
 
     for line in eval_stdout.split('\n'):
         parts = line.split('\t')
@@ -54,7 +128,8 @@ def run_dpr_retrieval_eval_and_return_metric(defs, json_file):
         topk: a dictionary of topk scores (e.g., {"Top5": <score>})
     """
     eval_cmd = f'python -m pyserini.eval.evaluate_dpr_retrieval --retrieval {json_file} {defs} '
-    eval_stdout, eval_stderr = run_command(eval_cmd)
+    result = run_command(eval_cmd)
+    eval_stdout = result.stdout
     topk = {}
     for line in eval_stdout.split('\n'):
         parts = line.split('\t')
@@ -76,7 +151,7 @@ def convert_trec_run_to_dpr_retrieval_json(topics,index,runfile,output):
         exit status: exit status
     """
     cmd = f'python -m pyserini.eval.convert_trec_run_to_dpr_retrieval_run --topics {topics} --index {index} --input {runfile} --output {output}'
-    return os.system(cmd)
+    return run_command(cmd, capture_output=False).returncode
 
 
 def run_fusion(run_ls, output, k):
@@ -92,4 +167,4 @@ def run_fusion(run_ls, output, k):
     """
     run_files = ' '.join(run_ls)
     cmd = f'python -m pyserini.fusion --runs {run_files} --output {output} --k {k}'
-    return os.system(cmd)
+    return run_command(cmd, capture_output=False).returncode

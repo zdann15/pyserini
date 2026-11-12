@@ -16,7 +16,6 @@
 
 import argparse
 import importlib.resources
-import math
 import os
 import sys
 import time
@@ -25,8 +24,16 @@ from datetime import datetime, timezone
 from string import Template
 
 import yaml
+from pyserini.util import run_command
 
-from ._base import fail_str, ok_str, okish_str, run_eval_and_return_metric
+from ._base import (
+    compare_reproduction_score,
+    format_eval_command,
+    format_reproduction_status,
+    format_run_command,
+    read_file,
+    run_eval_and_return_metric,
+)
 
 dense_threads = 16
 dense_batch_size = 512
@@ -35,29 +42,15 @@ trec_eval_metric_definitions = {
     'nDCG@5': '-c -m ndcg_cut.5',
     'nDCG@10': '-c -m ndcg_cut.10',
     'R@5': '-c -m recall.5',
-    'R@10': '-c -m recall.10'
+    'R@10': '-c -m recall.10',
 }
 
 
-def format_run_command(raw):
-    return (
-        raw.replace("--topics", "\\\n  --topics")
-        .replace('--encoder', '\\\n  --encoder')
-        .replace("--index", "\\\n  --index")
-        .replace("--output-format", "\\\n  --output-format")
-        .replace("--output ", "\\\n  --output ")
-        .replace("--fp16 ", "\\\n  --fp16 ")
-        .replace("--hits", "\\\n  --hits")
-    )
-
-def format_eval_command(raw):
-    return raw.replace("-c ", "\\\n  -c ").replace("run.", "\\\n  run.")
-
-def read_file(f):
-    fin = open(importlib.resources.files("pyserini.2cr") / f, "r")
-    text = fin.read()
-    fin.close()
-    return text
+def print_command_block(cmd):
+    print('```bash')
+    print(format_run_command(cmd))
+    print('```')
+    print()
 
 def list_conditions():  
     with importlib.resources.files('pyserini.2cr').joinpath('mmeb.yaml').open('r') as f:  
@@ -81,7 +74,7 @@ def print_results_by_metric_position(table, position, metric_name):
     conditions = ['gme-qwen2-vl-2b-instruct', 'vlm2vec-v2.0']
     for condition in conditions:
         print(f'{condition:<{condition_width}}', end='')
-    print('')
+    print()
     
     for dataset in sorted(table.keys()):
         print(f'{dataset:<{dataset_width}}', end='')
@@ -93,8 +86,8 @@ def print_results_by_metric_position(table, position, metric_name):
             else:
                 score = 0.0
             print(f'{score:<{condition_width}.4f}', end='')
-        print('')
-    print('')
+        print()
+    print()
 
 def run_conditions(args):  
     start = time.time()  
@@ -124,12 +117,12 @@ def run_conditions(args):
                 runfile = os.path.join(args.directory, f'run.mmeb-visdoc-{dataset}.{name}.txt')  
                 cmd = Template(cmd_template).substitute(dataset=dataset, output=runfile, dense_threads=dense_threads, dense_batch_size=dense_batch_size, split=split)  
                   
-                if args.display_commands:  
-                    print(f'\n```bash\n{format_run_command(cmd)}\n```\n')  
+                if args.display_commands:
+                    print_command_block(cmd)
                       
                 if not os.path.exists(runfile):  
                     if not args.dry_run:  
-                        os.system(cmd)  
+                        run_command(cmd, capture_output=False)
                           
                 for expected in datasets['scores']:  
                     for metric in expected:  
@@ -137,24 +130,20 @@ def run_conditions(args):
                             if not os.path.exists(runfile):  
                                 continue  
                                   
-                            qrels_name = f"mmeb-visdoc-{dataset}-{get_split(dataset)}"
-                            score = float(run_eval_and_return_metric(  
-                                metric, qrels_name,
-                                trec_eval_metric_definitions[metric], runfile))  
+                            qrels_name = f'mmeb-visdoc-{dataset}-{get_split(dataset)}'
+                            score = float(run_eval_and_return_metric(metric, qrels_name,
+                                trec_eval_metric_definitions[metric], runfile, display_command=args.display_commands))
                                   
-                            if math.isclose(score, float(expected[metric])):  
-                                result = ok_str  
-                            elif abs(score - float(expected[metric])) <= 0.0005 or score > float(expected[metric]):
-                                result = okish_str + f' expected {expected[metric]:.4f}'  
-                            else:  
-                                result = fail_str + f' expected {expected[metric]:.4f}'  
+                            expected_score = float(expected[metric])
+                            status = compare_reproduction_score(score, expected_score)
+                            result = format_reproduction_status(status, expected_score)
                             print(f'      {metric:7}: {score:.4f} {result}')  
                               
                             table[dataset][name][metric] = score  
                         else:  
                             table[dataset][name][metric] = expected[metric]  
                               
-            print('')  
+            print()
     
     print_results_by_metric_position(table, 0, 'nDCG@5')
     print_results_by_metric_position(table, 1, 'nDCG@10')
@@ -165,7 +154,7 @@ def run_conditions(args):
     start_str = datetime.fromtimestamp(start, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')  
     end_str = datetime.fromtimestamp(end, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')  
       
-    print('\n')  
+    print()
     print(f'Start time: {start_str}')  
     print(f'End time: {end_str}')  
     print(f'Total elapsed time: {end - start:.0f}s ~{(end - start)/3600:.1f}hr')
@@ -234,7 +223,7 @@ def generate_report(args):
         
     all_rows = '\n'.join(html_rows)    
     with open(args.output, 'w') as out:    
-        out.write(Template(html_template).substitute(title='MMEB Visual Document Datasets Regressions', rows=all_rows))
+        out.write(Template(html_template).substitute(title='Pyserini: MMEB', rows=all_rows))
 
 
 if __name__ == '__main__':  
@@ -282,4 +271,3 @@ if __name__ == '__main__':
         sys.exit()  
   
     run_conditions(args)
-
